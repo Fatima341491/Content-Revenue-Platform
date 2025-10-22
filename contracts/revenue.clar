@@ -1,30 +1,191 @@
+;; Content Creator Revenue Platform
+(define-constant platform-owner tx-sender)
+(define-constant access-denied (err u100))
+(define-constant insufficient-tokens (err u101))
+(define-constant txn-error (err u102))
+(define-constant invalid-value (err u103))
+(define-constant invalid-count (err u104))
+(define-constant invalid-ratio (err u105))
+(define-constant withdrawal-error (err u106))
+(define-constant same-user (err u107))
+(define-constant supply-exceeded (err u108))
+(define-constant invalid-supply (err u109))
+(define-constant content-locked (err u110))
+(define-constant unverified-creator (err u111))
+(define-constant verified-creator (err u112))
+(define-constant bonus-error (err u113))
 
-;; title: revenue
-;; version:
-;; summary:
-;; description:
+(define-data-var token-rate uint u100)
+(define-data-var creator-cap uint u10000)
+(define-data-var platform-cut uint u5)
+(define-data-var cashout-rate uint u90)
+(define-data-var max-supply uint u1000000)
+(define-data-var tokens-minted uint u0)
+(define-data-var streaming-yield uint u10)
+(define-data-var verification-bonus uint u50)
 
-;; traits
-;;
+(define-map creator-tokens principal uint)
+(define-map creator-wallet principal uint)
+(define-map token-marketplace {creator: principal} {tokens: uint, price: uint})
+(define-map streaming-tokens principal {tokens: uint, start-block: uint})
+(define-map verified-creators principal bool)
+(define-map creator-rating principal uint)
+(define-map locked-tokens principal {tokens: uint, unlock-block: uint})
 
-;; token definitions
-;;
+(define-private (calc-platform-cut (total uint))
+  (/ (* total (var-get platform-cut)) u100))
 
-;; constants
-;;
+(define-private (calc-cashout (tokens uint))
+  (/ (* tokens (var-get token-rate) (var-get cashout-rate)) u100))
 
-;; data vars
-;;
+(define-private (modify-supply (change int))
+  (let ((current (var-get tokens-minted))
+        (new-total (if (< change 0) (if (>= current (to-uint (- 0 change)))
+                   (- current (to-uint (- 0 change))) u0) (+ current (to-uint change)))))
+    (asserts! (<= new-total (var-get max-supply)) supply-exceeded)
+    (var-set tokens-minted new-total) (ok true)))
 
-;; data maps
-;;
+(define-public (set-token-rate (rate uint))
+  (begin (asserts! (is-eq tx-sender platform-owner) access-denied)
+    (asserts! (> rate u0) invalid-value) (var-set token-rate rate) (ok true)))
 
-;; public functions
-;;
+(define-public (set-platform-cut (cut uint))
+  (begin (asserts! (is-eq tx-sender platform-owner) access-denied)
+    (asserts! (<= cut u100) invalid-ratio) (var-set platform-cut cut) (ok true)))
 
-;; read only functions
-;;
+(define-public (set-cashout-rate (rate uint))
+  (begin (asserts! (is-eq tx-sender platform-owner) access-denied)
+    (asserts! (<= rate u100) invalid-ratio) (var-set cashout-rate rate) (ok true)))
 
-;; private functions
-;;
+(define-public (set-max-supply (supply uint))
+  (begin (asserts! (is-eq tx-sender platform-owner) access-denied)
+    (asserts! (>= supply (var-get tokens-minted)) invalid-supply)
+    (var-set max-supply supply) (ok true)))
 
+(define-public (post-tokens (tokens uint) (price uint))
+  (let ((owned (default-to u0 (map-get? creator-tokens tx-sender)))
+        (posted (get tokens (default-to {tokens: u0, price: u0} 
+         (map-get? token-marketplace {creator: tx-sender})))) (total (+ tokens posted)))
+    (asserts! (> tokens u0) invalid-count) (asserts! (> price u0) invalid-value)
+    (asserts! (>= owned total) insufficient-tokens) (try! (modify-supply (to-int tokens)))
+    (map-set token-marketplace {creator: tx-sender} {tokens: total, price: price}) (ok true)))
+
+(define-public (remove-tokens (tokens uint))
+  (let ((posted (get tokens (default-to {tokens: u0, price: u0} 
+         (map-get? token-marketplace {creator: tx-sender})))))
+    (asserts! (>= posted tokens) insufficient-tokens) (try! (modify-supply (to-int (- tokens))))
+    (map-set token-marketplace {creator: tx-sender} {tokens: (- posted tokens),
+      price: (get price (default-to {tokens: u0, price: u0} 
+      (map-get? token-marketplace {creator: tx-sender})))}) (ok true)))
+
+(define-public (support-creator (creator principal) (tokens uint))
+  (let ((listing (default-to {tokens: u0, price: u0} (map-get? token-marketplace {creator: creator})))
+        (cost (* tokens (get price listing))) (cut (calc-platform-cut cost))
+        (total (+ cost cut)) (creator-balance (default-to u0 (map-get? creator-tokens creator)))
+        (supporter-wallet (default-to u0 (map-get? creator-wallet tx-sender)))
+        (creator-wallet-bal (default-to u0 (map-get? creator-wallet creator)))
+        (owner-wallet (default-to u0 (map-get? creator-wallet platform-owner))))
+    (asserts! (not (is-eq tx-sender creator)) same-user)
+    (asserts! (> tokens u0) invalid-count)
+    (asserts! (>= (get tokens listing) tokens) insufficient-tokens)
+    (asserts! (>= creator-balance tokens) insufficient-tokens)
+    (asserts! (>= supporter-wallet total) insufficient-tokens)
+    (map-set creator-tokens creator (- creator-balance tokens))
+    (map-set token-marketplace {creator: creator} {tokens: (- (get tokens listing) tokens), price: (get price listing)})
+    (map-set creator-wallet tx-sender (- supporter-wallet total))
+    (map-set creator-tokens tx-sender (+ (default-to u0 (map-get? creator-tokens tx-sender)) tokens))
+    (map-set creator-wallet creator (+ creator-wallet-bal cost))
+    (map-set creator-wallet platform-owner (+ owner-wallet cut))
+    (map-set creator-rating creator (+ (default-to u0 (map-get? creator-rating creator)) u1)) (ok true)))
+
+(define-public (cashout-tokens (tokens uint))
+  (let ((owned (default-to u0 (map-get? creator-tokens tx-sender)))
+        (payout (calc-cashout tokens))
+        (owner-wallet (default-to u0 (map-get? creator-wallet platform-owner))))
+    (asserts! (> tokens u0) invalid-count) (asserts! (>= owned tokens) insufficient-tokens)
+    (asserts! (>= owner-wallet payout) withdrawal-error)
+    (map-set creator-tokens tx-sender (- owned tokens))
+    (map-set creator-wallet tx-sender (+ (default-to u0 (map-get? creator-wallet tx-sender)) payout))
+    (map-set creator-wallet platform-owner (- owner-wallet payout))
+    (map-set creator-tokens platform-owner (+ (default-to u0 (map-get? creator-tokens platform-owner)) tokens))
+    (try! (modify-supply (to-int (- tokens)))) (ok true)))
+
+(define-public (start-streaming (tokens uint))
+  (let ((owned (default-to u0 (map-get? creator-tokens tx-sender)))
+        (streaming (get tokens (default-to {tokens: u0, start-block: u0} (map-get? streaming-tokens tx-sender)))))
+    (asserts! (> tokens u0) invalid-count) (asserts! (>= owned tokens) insufficient-tokens)
+    (map-set creator-tokens tx-sender (- owned tokens))
+    (map-set streaming-tokens tx-sender {tokens: (+ streaming tokens), start-block: block-height}) (ok true)))
+
+(define-public (stop-streaming (tokens uint))
+  (let ((stream (default-to {tokens: u0, start-block: u0} (map-get? streaming-tokens tx-sender)))
+        (streaming (get tokens stream)) (duration (- block-height (get start-block stream)))
+        (earnings (/ (* tokens (var-get streaming-yield) duration) u10000))
+        (owner-wallet (default-to u0 (map-get? creator-wallet platform-owner))))
+    (asserts! (> tokens u0) invalid-count) (asserts! (>= streaming tokens) insufficient-tokens)
+    (asserts! (>= owner-wallet earnings) bonus-error)
+    (map-set streaming-tokens tx-sender {tokens: (- streaming tokens), start-block: block-height})
+    (map-set creator-tokens tx-sender (+ (default-to u0 (map-get? creator-tokens tx-sender)) tokens))
+    (map-set creator-wallet tx-sender (+ (default-to u0 (map-get? creator-wallet tx-sender)) earnings))
+    (map-set creator-wallet platform-owner (- owner-wallet earnings)) (ok true)))
+
+(define-public (lock-tokens (tokens uint) (blocks uint))
+  (let ((owned (default-to u0 (map-get? creator-tokens tx-sender)))
+        (locked (get tokens (default-to {tokens: u0, unlock-block: u0} (map-get? locked-tokens tx-sender)))))
+    (asserts! (> tokens u0) invalid-count) (asserts! (> blocks u0) invalid-count)
+    (asserts! (>= owned tokens) insufficient-tokens) (map-set creator-tokens tx-sender (- owned tokens))
+    (map-set locked-tokens tx-sender {tokens: (+ locked tokens), unlock-block: (+ block-height blocks)}) (ok true)))
+
+(define-public (unlock-tokens)
+  (let ((lock (default-to {tokens: u0, unlock-block: u0} (map-get? locked-tokens tx-sender)))
+        (locked (get tokens lock)) (unlock-block (get unlock-block lock)))
+    (asserts! (>= block-height unlock-block) content-locked)
+    (asserts! (> locked u0) invalid-count)
+    (map-set creator-tokens tx-sender (+ (default-to u0 (map-get? creator-tokens tx-sender)) locked))
+    (map-set locked-tokens tx-sender {tokens: u0, unlock-block: u0}) (ok true)))
+
+(define-public (verify-creator (creator principal))
+  (begin (asserts! (is-eq tx-sender platform-owner) access-denied)
+    (asserts! (not (default-to false (map-get? verified-creators creator))) verified-creator)
+    (map-set verified-creators creator true)
+    (map-set creator-rating creator (+ (default-to u0 (map-get? creator-rating creator)) u100))
+    (map-set creator-wallet creator (+ (default-to u0 (map-get? creator-wallet creator)) (var-get verification-bonus))) (ok true)))
+
+(define-public (send-batch (recipients (list 10 {user: principal, tokens: uint})))
+  (let ((owned (default-to u0 (map-get? creator-tokens tx-sender)))
+        (total (fold + (map get-tokens recipients) u0)))
+    (asserts! (>= owned total) insufficient-tokens)
+    (map-set creator-tokens tx-sender (- owned total)) (ok (map process-send recipients))))
+
+(define-private (get-tokens (send {user: principal, tokens: uint})) (get tokens send))
+
+(define-private (process-send (send {user: principal, tokens: uint}))
+  (let ((user (get user send)) (tokens (get tokens send))
+        (balance (default-to u0 (map-get? creator-tokens user))))
+    (map-set creator-tokens user (+ balance tokens)) true))
+
+(define-read-only (get-token-rate) (ok (var-get token-rate)))
+(define-read-only (get-platform-cut) (ok (var-get platform-cut)))
+(define-read-only (get-cashout-rate) (ok (var-get cashout-rate)))
+(define-read-only (get-creator-tokens (creator principal)) (ok (default-to u0 (map-get? creator-tokens creator))))
+(define-read-only (get-creator-wallet (creator principal)) (ok (default-to u0 (map-get? creator-wallet creator))))
+(define-read-only (get-token-listing (creator principal)) (ok (default-to {tokens: u0, price: u0} (map-get? token-marketplace {creator: creator}))))
+(define-read-only (get-creator-cap) (ok (var-get creator-cap)))
+(define-read-only (get-tokens-minted) (ok (var-get tokens-minted)))
+(define-read-only (get-max-supply) (ok (var-get max-supply)))
+(define-read-only (get-streaming-tokens (creator principal)) (ok (default-to {tokens: u0, start-block: u0} (map-get? streaming-tokens creator))))
+(define-read-only (get-locked-tokens (creator principal)) (ok (default-to {tokens: u0, unlock-block: u0} (map-get? locked-tokens creator))))
+(define-read-only (get-creator-rating (creator principal)) (ok (default-to u0 (map-get? creator-rating creator))))
+(define-read-only (is-verified-creator (creator principal)) (ok (default-to false (map-get? verified-creators creator))))
+
+(define-public (set-creator-cap (cap uint))
+  (begin (asserts! (is-eq tx-sender platform-owner) access-denied)
+    (asserts! (> cap u0) invalid-count) (var-set creator-cap cap) (ok true)))
+
+(define-public (set-streaming-yield (yield uint))
+  (begin (asserts! (is-eq tx-sender platform-owner) access-denied)
+    (asserts! (<= yield u100) invalid-ratio) (var-set streaming-yield yield) (ok true)))
+
+(define-public (set-verification-bonus (bonus uint))
+  (begin (asserts! (is-eq tx-sender platform-owner) access-denied)
+    (asserts! (> bonus u0) invalid-count) (var-set verification-bonus bonus) (ok true)))
